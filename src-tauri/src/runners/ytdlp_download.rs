@@ -250,22 +250,72 @@ pub async fn run_ytdlp_download(
             parse_error_line(&line_str, &error_parser, &app, &entry);
           }
           YtdlpCommandEvent::Terminated(term) => {
-            if term.code == Some(0) {
-              let mut covers = if save_thumbnail {
-                thumbnail_artifacts(thumbnails.path()).map_err(|err| output_failure(&app, &entry, err))?
-              } else {
-                Vec::new()
-              };
-              let explicit_tracks = entry.overrides.as_ref().and_then(|value| value.subtitles.as_ref()).is_some_and(|value| value.manual_languages.is_some() || value.auto_languages.is_some());
-              let subtitles = finish_download_subtitles(manifest.path(), &subtitle_settings, requested_subtitles, explicit_tracks, entry.subtitles_only)
-                .map_err(|err| subtitle_failure(&app, &entry, err))?;
-              let primary_files = if entry.thumbnail_only {
-                std::mem::take(&mut covers)
-              } else if entry.subtitles_only {
-                subtitles.clone()
-              } else {
-                media_artifacts(media_manifest.path()).map_err(|err| output_failure(&app, &entry, err))?
-              };
+            // yt-dlp can exit nonzero after the media file was already
+            // downloaded and merged, for example when the post-merge
+            // thumbnail or subtitle request receives HTTP 403. Recover the
+            // completed media instead of discarding the whole download.
+            let recovered = if term.code == Some(0)
+              || entry.thumbnail_only
+              || entry.subtitles_only
+            {
+              Vec::new()
+            } else {
+              recover_completed_media(&stage)
+            };
+            if term.code != Some(0) && recovered.is_empty() {
+              let exit = term.code.unwrap_or(1);
+              emit_download(&app, &entry,
+                "media_fatal",
+                MediaFatalPayload::with_exit(
+                  entry.group_id.clone(),
+                  entry.id.clone(),
+                  exit,
+                  format!("Download failed for group {}", entry.group_id),
+                ),
+              );
+              return Err(YtdlpDownloadError::NonZeroExit(exit));
+            }
+            let recovered_download = !recovered.is_empty();
+            let mut failure_note = recovered_download
+              .then(|| format!("yt-dlp exited with code {}", term.code.unwrap_or(1)));
+
+            let mut covers = if save_thumbnail {
+              thumbnail_artifacts(thumbnails.path()).map_err(|err| output_failure(&app, &entry, err))?
+            } else {
+              Vec::new()
+            };
+            let explicit_tracks = entry.overrides.as_ref().and_then(|value| value.subtitles.as_ref()).is_some_and(|value| value.manual_languages.is_some() || value.auto_languages.is_some());
+            let subtitles = if recovered_download {
+              // The manifest prints may not have fired when post-processing
+              // failed; keep any subtitle files that were already written.
+              match super::subtitles::finish_subtitles(
+                manifest.path(),
+                subtitle_settings.chinese_priority && !explicit_tracks,
+                false,
+              ) {
+                Ok(files) => files,
+                Err(err) => {
+                  let note = failure_note.get_or_insert_with(String::new);
+                  if !note.is_empty() {
+                    note.push_str("; ");
+                  }
+                  note.push_str(&err.to_string());
+                  Vec::new()
+                }
+              }
+            } else {
+              finish_download_subtitles(manifest.path(), &subtitle_settings, requested_subtitles, explicit_tracks, entry.subtitles_only)
+                .map_err(|err| subtitle_failure(&app, &entry, err))?
+            };
+            let primary_files = if entry.thumbnail_only {
+              std::mem::take(&mut covers)
+            } else if entry.subtitles_only {
+              subtitles.clone()
+            } else if recovered_download {
+              recovered
+            } else {
+              media_artifacts(media_manifest.path()).map_err(|err| output_failure(&app, &entry, err))?
+            };
               let sets = group_artifacts(primary_files, subtitles, covers, entry.subtitles_only, &stage)
                 .map_err(|err| output_failure(&app, &entry, err))?;
               for set in &sets {
@@ -303,20 +353,29 @@ pub async fn run_ytdlp_download(
                   group_id: entry.group_id.clone(),
                 },
               );
+              if let Some(note) = failure_note {
+                if !note.is_empty() {
+                  emit_download(&app, &entry,
+                    "media_diagnostic",
+                    MediaDiagnosticPayload {
+                      id: entry.id.clone(),
+                      group_id: entry.group_id.clone(),
+                      level: crate::models::error::DiagnosticLevel::Warning,
+                      code: "postProcessRecovered".into(),
+                      component: Some("yt-dlp".into()),
+                      message: format!(
+                        "媒体文件已下载合成完成，但附加步骤失败（如封面或字幕），已保留成品：{note}"
+                      ),
+                      raw: note,
+                      timestamp: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis(),
+                    },
+                  );
+                }
+              }
               return Ok(());
-            }
-
-            let exit = term.code.unwrap_or(1);
-            emit_download(&app, &entry,
-              "media_fatal",
-              MediaFatalPayload::with_exit(
-                entry.group_id.clone(),
-                entry.id.clone(),
-                exit,
-                format!("Download failed for group {}", entry.group_id),
-              ),
-            );
-            return Err(YtdlpDownloadError::NonZeroExit(exit));
           }
           YtdlpCommandEvent::Error(err) => {
             if child.shutdown().await.is_err() {
@@ -514,6 +573,58 @@ fn media_artifacts(manifest: &Path) -> io::Result<Vec<PathBuf>> {
     .filter(|line| !line.trim().is_empty())
     .map(|line| serde_json::from_str::<PathBuf>(line).map_err(io::Error::other))
     .collect()
+}
+
+const RECOVERABLE_MEDIA_EXTENSIONS: [&str; 14] = [
+  "mp4", "mkv", "webm", "mov", "m4v", "ts", "3gp", "m4a", "mp3", "opus", "flac", "wav", "aac",
+  "ogg",
+];
+
+/// The staging directory holds this job's merged media plus known sidecars.
+/// Single-format intermediates keep a `.f<id>` segment until the merge
+/// deletes them, and unfinished files carry `.part`/`.ytdl` suffixes, so a
+/// remaining plain media file means the merge itself completed.
+fn recover_completed_media(stage: &Path) -> Vec<PathBuf> {
+  let Ok(entries) = fs::read_dir(stage) else {
+    return Vec::new();
+  };
+  let mut recovered: Vec<PathBuf> = entries
+    .flatten()
+    .filter(|entry| {
+      entry
+        .file_type()
+        .map(|kind| kind.is_file())
+        .unwrap_or(false)
+    })
+    .map(|entry| entry.path())
+    .filter(|path| {
+      let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+        return false;
+      };
+      if name.ends_with(".part") || name.ends_with(".ytdl") || name.ends_with(".temp") {
+        return false;
+      }
+      let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
+        return false;
+      };
+      if !RECOVERABLE_MEDIA_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str()) {
+        return false;
+      }
+      let stem = name.strip_suffix(&format!(".{extension}")).unwrap_or(name);
+      !stem.rsplit('.').next().is_some_and(|segment| {
+        segment.len() > 1
+          && segment.starts_with('f')
+          && segment[1..].bytes().all(|byte| byte.is_ascii_digit())
+      })
+    })
+    .filter(|path| {
+      fs::metadata(path)
+        .map(|meta| meta.len() > 0)
+        .unwrap_or(false)
+    })
+    .collect();
+  recovered.sort();
+  recovered
 }
 
 fn thumbnail_artifacts(manifest: &Path) -> io::Result<Vec<PathBuf>> {
@@ -891,6 +1002,31 @@ mod tests {
       let [a, b] = jobs.map(|job| job.join().unwrap());
       assert_ne!(a, b);
     });
+  }
+
+  #[test]
+  fn recovery_finds_only_completed_merged_media_in_staging() {
+    let stage = tempfile::tempdir().unwrap();
+    let merged = stage.path().join("Japanese Steak.mp4");
+    std::fs::write(&merged, b"merged media").unwrap();
+    std::fs::write(stage.path().join("Japanese Steak.en.srt"), b"subs").unwrap();
+    std::fs::write(stage.path().join("Japanese Steak.jpg"), b"cover").unwrap();
+    // Intermediates, unfinished files, sidecars and directories are ignored.
+    std::fs::write(stage.path().join("Japanese Steak.f137.mp4"), b"video only").unwrap();
+    std::fs::write(stage.path().join("Japanese Steak.f140.m4a"), b"audio only").unwrap();
+    std::fs::write(stage.path().join("Other.mp4.part"), b"partial").unwrap();
+    std::fs::write(stage.path().join("thumbnail.v1.jpg.part"), b"partial cover").unwrap();
+    std::fs::create_dir(stage.path().join("nested")).unwrap();
+
+    assert_eq!(super::recover_completed_media(stage.path()), vec![merged]);
+  }
+
+  #[test]
+  fn recovery_ignores_empty_media_files() {
+    let stage = tempfile::tempdir().unwrap();
+    std::fs::write(stage.path().join("clip.mp4"), b"").unwrap();
+
+    assert!(super::recover_completed_media(stage.path()).is_empty());
   }
 
   #[test]

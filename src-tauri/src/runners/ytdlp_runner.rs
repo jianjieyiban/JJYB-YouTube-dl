@@ -791,7 +791,15 @@ fn resolve_subtitle_request(
   overrides: Option<&crate::models::download::SubtitleOverrides>,
   subtitle_inventory: Option<&SubtitleInventory>,
 ) -> Option<ResolvedSubtitleRequest> {
-  let inventory = subtitle_inventory?;
+  // Metadata sometimes arrives without a usable track inventory (for example
+  // when the platform omits captions under bot checks). Fall back to the
+  // configured languages so a download still requests subtitles instead of
+  // silently disabling them.
+  let inventory = subtitle_inventory
+    .filter(|value| !value.manual_languages.is_empty() || !value.auto_languages.is_empty());
+  let Some(inventory) = inventory else {
+    return fallback_subtitle_request(settings, overrides);
+  };
   if settings.chinese_priority
     && !overrides
       .is_some_and(|value| value.manual_languages.is_some() || value.auto_languages.is_some())
@@ -865,6 +873,53 @@ fn resolve_subtitle_request(
       include_auto_generated: safe_for_auto,
     })
   }
+}
+
+fn fallback_subtitle_request(
+  settings: &SubtitleSettings,
+  overrides: Option<&crate::models::download::SubtitleOverrides>,
+) -> Option<ResolvedSubtitleRequest> {
+  if let Some(overrides) = overrides {
+    let has_source_specific_languages =
+      overrides.manual_languages.is_some() || overrides.auto_languages.is_some();
+    if has_source_specific_languages {
+      let mut languages = Vec::new();
+      for value in overrides
+        .manual_languages
+        .iter()
+        .flatten()
+        .chain(overrides.auto_languages.iter().flatten())
+      {
+        let trimmed = value.trim().to_ascii_lowercase();
+        if !trimmed.is_empty() && !languages.contains(&trimmed) {
+          languages.push(trimmed);
+        }
+      }
+      if languages.is_empty() {
+        return None;
+      }
+      return Some(ResolvedSubtitleRequest {
+        languages,
+        include_auto_generated: true,
+      });
+    }
+  }
+
+  let mut languages = sanitize_subtitle_languages(&settings.languages);
+  if settings.chinese_priority {
+    for preferred in ["zh-hans", "zh-hant"] {
+      if !languages.iter().any(|value| value == preferred) {
+        languages.push(preferred.into());
+      }
+    }
+  }
+  if languages.is_empty() {
+    return None;
+  }
+  Some(ResolvedSubtitleRequest {
+    include_auto_generated: settings.include_auto_generated || settings.chinese_priority,
+    languages,
+  })
 }
 
 fn resolve_chinese_priority(
@@ -1629,7 +1684,7 @@ mod tests {
   }
 
   #[test]
-  fn subtitles_require_inventory() {
+  fn subtitles_without_inventory_fall_back_to_configured_languages() {
     let settings = SubtitleSettings {
       enabled: true,
       chinese_priority: false,
@@ -1637,7 +1692,50 @@ mod tests {
       ..Default::default()
     };
 
+    let args = build_subtitle_args(&settings, None, None).expect("args");
+    assert!(args.contains(&"--write-subs".to_string()));
+    assert!(!args.contains(&"--write-auto-subs".to_string()));
+    assert_eq!(args.last(), Some(&"^en$".to_string()));
+  }
+
+  #[test]
+  fn subtitles_without_inventory_keep_chinese_priority_fallback() {
+    let settings = SubtitleSettings {
+      enabled: true,
+      ..Default::default()
+    };
+
+    let args = build_subtitle_args(&settings, None, None).expect("args");
+    assert!(args.contains(&"--write-auto-subs".to_string()));
+    assert_eq!(args[8], "^zh\\-hans$,^zh\\-hant$");
+  }
+
+  #[test]
+  fn subtitles_disabled_still_requires_nothing() {
+    let settings = SubtitleSettings {
+      enabled: false,
+      ..Default::default()
+    };
+
     assert!(build_subtitle_args(&settings, None, None).is_none());
+  }
+
+  #[test]
+  fn subtitles_source_specific_override_without_inventory_requests_selected_languages() {
+    let settings = SubtitleSettings {
+      enabled: true,
+      chinese_priority: false,
+      languages: vec!["en".into()],
+      ..Default::default()
+    };
+    let overrides = crate::models::download::SubtitleOverrides {
+      manual_languages: Some(vec!["en".into()]),
+      auto_languages: Some(vec!["nl".into()]),
+      ..Default::default()
+    };
+
+    let args = build_subtitle_args(&settings, Some(&overrides), None).expect("args");
+    assert_eq!(args[8], "^en$,^nl$");
   }
 
   #[test]

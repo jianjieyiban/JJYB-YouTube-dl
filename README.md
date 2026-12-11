@@ -4,9 +4,15 @@
 
 面向中文用户的桌面媒体下载工具：下载视频、音频、播放列表、平台字幕与封面，通过 yt-dlp 解析媒体、FFmpeg 合并和转换，采用 Vue 3、TypeScript、Tauri 2 与 Rust。仅下载自己拥有权利或已获授权的内容，遵守法律与平台条款。
 
-**3.4.5 维护版已发布 · 修改日期：2026-11-21 · 发行目标仅 Windows x64 便携版。** 下文下载与启动示例对应 3.4.5 正式资产。版本和可下载资产以实际 Release 为准。不提供安装器、macOS、Linux 或 ARM 发行包。
+**3.4.6 维护版已发布 · 修改日期：2026-12-12 · 发行目标仅 Windows x64 便携版。** 下文下载与启动示例对应 3.4.6 正式资产。版本和可下载资产以实际 Release 为准。不提供安装器、macOS、Linux 或 ARM 发行包。
 
 [最新正式下载](https://github.com/jianjieyiban/JJYB-YouTube-dl/releases/latest) · [全部版本](https://github.com/jianjieyiban/JJYB-YouTube-dl/releases) · [源码仓库](https://github.com/jianjieyiban/JJYB-YouTube-dl) · [中文操作速查](docs/使用文档.md) · [问题反馈](https://github.com/jianjieyiban/JJYB-YouTube-dl/issues)
+
+## 3.4.6 已发布：合并后附加步骤失败不再丢弃成品
+
+- 修复"音视频下载合并完成后反而报错"的问题：yt-dlp 在合成之后才抓取封面和字幕，任一请求被平台拒绝（如 HTTP 403）会让整个任务显示失败。现在只要媒体文件已合成完成，任务会正常完成并保留成品，附加步骤失败降级为警告提示，可用"仅字幕"模式单独补字幕。
+- 修复字幕勾选框在平台元数据漏报字幕轨（风控时常见）时整个消失、用户无法勾选的问题：单视频一律显示该勾选框；元数据没有字幕清单时按设置的语言（中文优先回退 zh-Hans/zh-Hant）直接尝试下载，视频确实没有字幕时不会报错。
+- 本轮门禁：前端单测 283 项/36 文件、mock E2E 27 项、lint 与类型检查、双前端构建全部通过；Rust 226 项测试全部通过（1 项按计划忽略），fmt 与严格 Clippy 通过（保留第三方 stronghold 既有警告）。新增暂存目录成品恢复与字幕回退的单元回归测试。历史 403/429 属平台侧临时拒绝，本次修复保证不再因此丢弃已合成的媒体，但不保证附加请求不再被拒。
 
 ## 3.4.5 已发布：更新与忙碌状态维护
 
@@ -52,7 +58,7 @@
 
 ## 1. 下载、校验与首次启动
 
-1. 打开上方**自有仓库**最新正式 Release，确认版本、发行说明和 Windows x64 便携资产。目前最新正式资产为 3.4.5；不要从第三方重打包网站下载。
+1. 打开上方**自有仓库**最新正式 Release，确认版本、发行说明和 Windows x64 便携资产。目前最新正式资产为 3.4.6；不要从第三方重打包网站下载。
 2. 下载完整便携 ZIP 和同一 Release 的 `SHA256SUMS`。单独的 EXE 仅供现有便携版替换更新，不包含工具、便携数据目录和外部许可证，不能代替完整 ZIP。下方命令以你实际下载的文件名替换占位名，不假定固定 ZIP 名称：
 
    ```powershell
@@ -62,14 +68,14 @@
 
    将输出的 64 位十六进制哈希与校验文件中**对应文件名**一行逐字比较（大小写无关）。不一致时停止使用并重新下载；SHA256 用于发现文件变化，单独的哈希文件不能替代可信来源与更新签名。
 3. 完整解压到自己有写权限的本地目录，例如 `D:\Apps\JJYB`；不要在 ZIP 内直接运行，也不建议放入受保护的 Program Files、网络共享或云同步目录。
-4. 保留主程序同目录的 `jjyb-portable` 和全部随附资源，双击包内主程序（3.4.5 为 `JJYB-YouTube-dl_3.4.5_x64.exe`）。Windows 需要 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。程序未作 Windows Authenticode 签名时可能显示未知发布者；先核实来源和哈希，不要关闭系统防护来掩盖问题。
+4. 保留主程序同目录的 `jjyb-portable` 和全部随附资源，双击包内主程序（3.4.6 为 `JJYB-YouTube-dl_3.4.6_x64.exe`）。Windows 需要 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。程序未作 Windows Authenticode 签名时可能显示未知发布者；先核实来源和哈希，不要关闭系统防护来掩盖问题。
 5. 首次打开选择中文、下载目录和常用输出设置，先用一条有权下载的短视频确认流程，再添加大批任务。界面语言可在**设置 → 外观 → 语言**手动选择简体中文、其他语言或跟随系统；保存后生效并在重启后保留。界面语言与下载字幕语言独立。
 
 目录示意（以发行包实际文件为准，不要据此删掉其他资源）：
 
 ```text
 JJYB/
-├─ JJYB-YouTube-dl_3.4.5_x64.exe  主程序
+├─ JJYB-YouTube-dl_3.4.6_x64.exe  主程序
 ├─ jjyb-portable/           便携配置、运行数据及可能的 bin/ 工具
 ├─ bin/                    可能随附的工具目录（如有）
 └─ 随附资源与许可证          必须完整保留

@@ -129,6 +129,10 @@ const selectedOptions = computed({
 });
 
 const hasSubtitleTracks = computed(() => {
+  // 单视频一律显示：平台元数据在风控时可能漏报字幕轨，勾选交给用户，
+  // 后端会按配置语言直接尝试下载（无字幕时不会报错）。
+  // 组合列表的每项字幕清单各自独立，仍沿用清单命中才显示。
+  if (Object.values(group.items).some(item => !item.entries)) return true;
   const { manual, auto } = getAvailableSubtitleLanguages(group.items);
   return manual.length > 0 || auto.length > 0;
 });

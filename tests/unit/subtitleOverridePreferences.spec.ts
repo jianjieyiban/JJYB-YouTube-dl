@@ -69,11 +69,12 @@ describe('ready card subtitle checkbox', () => {
     };
   }
 
-  it.each([undefined, { manualLanguages: [], autoLanguages: [] }])('hides with no available tracks (%j)', (inventory) => {
+  it.each([undefined, { manualLanguages: [], autoLanguages: [] }])('shows for single videos even with no available tracks (%j)', (inventory) => {
+    // 平台元数据在风控时可能漏报字幕轨；勾选框必须保留，由后端按配置语言尝试。
     const group = createReadyGroup();
     group.items.ready.subtitleInventory = inventory;
     const wrapper = mount(MediaConfigureStep, { props: { group }, global: { plugins: [i18n] } });
-    expect(wrapper.find('input[type="checkbox"]').exists()).toBe(false);
+    expect(wrapper.find('input[type="checkbox"]').exists()).toBe(true);
   });
 
   it('shows subtitles-only mode as checked even when the ordinary task opts out', async () => {
